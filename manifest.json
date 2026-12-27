@@ -1,0 +1,64 @@
+{
+  "manifest_version": 3,
+  "name": "Yuzu Manga Translation",
+  "short_name": "Yuzu Manga",
+  "version": "1.3.1",
+  "description": "Yuzu Manga Translation — 面向条漫与切片漫画的本地双引擎汉化扩展：主用 Gemini / OpenAI 兼容视觉模型（支持跨切片拼图与气泡底色采样），失败或限流时可切换离线 OCR + 谷歌翻译。",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://miwumh.com/*",
+    "https://*.miwumh.com/*",
+    "https://*.bakamh.de/*",
+    "https://generativelanguage.googleapis.com/*",
+    "https://translate.googleapis.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Yuzu Manga Translation",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://miwumh.com/*",
+        "https://*.miwumh.com/*"
+      ],
+      "js": [
+        "content/content.js"
+      ],
+      "css": [
+        "content/content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  }
+}

@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yuzu Manga Translation — 设置</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="page-head">
+      <div class="brand">
+        <img src="../icons/icon-128.png" alt="Yuzu Manga Translation" class="logo">
+        <div class="brand-text">
+          <div class="title-row">
+            <h1 data-i18n="optionsHeading">Yuzu Manga Translation</h1>
+            <span class="version-tag">v1.3.1</span>
+          </div>
+          <p class="subtitle" data-i18n="optionsSubtitle">本地漫画翻译 · 密钥仅存于浏览器本地</p>
+        </div>
+      </div>
+      <div class="head-right">
+        <select id="uiLang" class="ui-lang-select" aria-label="Interface language">
+          <option value="zh">中文</option>
+          <option value="en">English</option>
+        </select>
+        <div class="head-stats" id="headStats">缓存 0 批</div>
+      </div>
+    </header>
+
+    <div class="banner banner-warn hidden" id="swMismatchBanner" role="alert">
+      <span id="swMismatchText"></span>
+    </div>
+
+    <main>
+      <section class="section">
+        <div class="section-head">
+          <h2 data-i18n="optSecGemini">Google Gemini</h2>
+          <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer" class="link" data-i18n="optGeminiLink">获取免费 Key ↗</a>
+        </div>
+        <p class="hint" data-i18n="optGeminiHint">直连 Google 官方接口，密钥仅保存在 chrome.storage.local。自动模式会在模型 404/429 时顺延尝试其他可用模型。</p>
+
+        <div class="field">
+          <label for="geminiApiKey" data-i18n="optGeminiKeyLabel">API 密钥</label>
+          <div class="input-group">
+            <input type="password" id="geminiApiKey" placeholder="AIzaSy..." data-i18n-placeholder="optGeminiKeyPlaceholder" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-secondary" id="btnToggleGeminiKey">显示</button>
+          </div>
+        </div>
+
+        <div class="banner banner-subtle hidden" id="switchToGeminiTip">
+          <span data-i18n="optSwitchToGeminiTip">当前默认引擎为离线 OCR，是否切回 Gemini 视觉？</span>
+          <button type="button" class="btn btn-primary btn-xs" id="btnSwitchToGemini" data-i18n="optSwitchToGeminiBtn">切回 Gemini</button>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="geminiModelSelect" data-i18n="optGeminiModelLabel">模型选择</label>
+            <select id="geminiModelSelect">
+              <option value="auto">自动轮询免费主力模型</option>
+              <option value="__custom__">自定义模型 ID…</option>
+            </select>
+          </div>
+          <div class="btn-inline-group">
+            <button type="button" class="btn btn-secondary" id="btnFetchModels" data-i18n="optBtnFetchModels">拉取可用模型</button>
+            <button type="button" class="btn btn-primary" id="btnTestGemini" data-i18n="optBtnTest">测试连通</button>
+          </div>
+        </div>
+
+        <div class="field hidden field-spaced" id="geminiCustomModelWrap">
+          <label for="geminiCustomModel" data-i18n="optGeminiCustomLabel">自定义模型 ID</label>
+          <input type="text" id="geminiCustomModel" placeholder="例如 gemma-4-31b-it（小写，无空格）" data-i18n-placeholder="optGeminiCustomPlaceholder" autocomplete="off" spellcheck="false">
+        </div>
+
+        <div class="model-meta" id="geminiModelMeta">尚未拉取模型列表</div>
+        <div class="test-result" id="geminiTestResult" aria-live="polite"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 data-i18n="optSecOpenai">OpenAI 兼容接口</h2>
+        </div>
+        <p class="hint" data-i18n="optOpenaiHint">支持 SiliconFlow、OpenRouter、Qwen-VL 或本地 Ollama（本地地址可留空密钥）。外部域名需先授权。</p>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="openaiBaseUrl" data-i18n="optOpenaiBaseUrl">Base URL</label>
+            <input type="text" id="openaiBaseUrl" placeholder="https://api.openai.com/v1" data-i18n-placeholder="optOpenaiBaseUrlPlaceholder" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="btn-inline-group">
+            <button type="button" class="btn btn-secondary" id="btnGrantOpenaiHost" data-i18n="optBtnGrantHost">授权此域名</button>
+          </div>
+        </div>
+
+        <div class="field field-spaced">
+          <label for="openaiApiKey" data-i18n="optOpenaiKey">API 密钥</label>
+          <div class="input-group">
+            <input type="password" id="openaiApiKey" placeholder="sk-...（本地服务可留空）" data-i18n-placeholder="optOpenaiKeyPlaceholder" autocomplete="off" spellcheck="false">
+            <button type="button" class="btn btn-secondary" id="btnToggleOpenaiKey">显示</button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="openaiModel" data-i18n="optOpenaiModel">视觉模型名</label>
+            <input type="text" id="openaiModel" placeholder="gpt-4o-mini / Qwen/Qwen2.5-VL-72B-Instruct" data-i18n-placeholder="optOpenaiModelPlaceholder" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="btn-inline-group">
+            <button type="button" class="btn btn-primary" id="btnTestOpenai" data-i18n="optBtnTest">测试连通</button>
+          </div>
+        </div>
+
+        <div class="test-result" id="openaiTestResult" aria-live="polite"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 data-i18n="optSecStrategy">翻译与预加载</h2>
+        </div>
+
+        <div class="grid-3">
+          <div class="field">
+            <label for="provider" data-i18n="optProvider">默认引擎</label>
+            <select id="provider">
+              <option value="gemini" data-i18n="engineGemini">Gemini 视觉</option>
+              <option value="openai" data-i18n="engineOpenai">OpenAI 兼容</option>
+              <option value="fallback" data-i18n="engineOffline">离线 OCR</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sourceLang" data-i18n="optSourceLang">源语言</label>
+            <select id="sourceLang">
+              <option value="auto" data-i18n="langAuto">自动检测</option>
+              <option value="en" data-i18n="langEn">英语</option>
+              <option value="ko" data-i18n="langKo">韩语</option>
+              <option value="ja" data-i18n="langJa">日语</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="targetLang" data-i18n="optTargetLang">目标语言</label>
+            <select id="targetLang">
+              <option value="zh-CN" data-i18n="langZhCN">简体中文</option>
+              <option value="zh-TW" data-i18n="langZhTW">繁体中文</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="field">
+            <label for="batchSize" data-i18n="optBatchSize">每批拼接页数（1–6）</label>
+            <input type="number" id="batchSize" min="1" max="6" step="1">
+          </div>
+          <div class="field">
+            <label for="preloadPages" data-i18n="optPreloadPages">向下预加载页数（0–24）</label>
+            <input type="number" id="preloadPages" min="0" max="24" step="1">
+          </div>
+          <div class="field">
+            <label for="minIntervalMs" data-i18n="optMinIntervalMs">AI 请求最小间隔（ms）</label>
+            <input type="number" id="minIntervalMs" min="500" max="30000" step="500">
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="maxImageWidth" data-i18n="optMaxImageWidth">拼图最大宽度（px）</label>
+            <input type="number" id="maxImageWidth" min="640" max="1280" step="40">
+          </div>
+          <div class="field">
+            <label for="jpegQuality" data-i18n="optJpegQuality">拼图压缩质量（0.6–0.95）</label>
+            <input type="number" id="jpegQuality" min="0.6" max="0.95" step="0.02">
+          </div>
+        </div>
+
+        <p class="hint hint-compact" data-i18n="optStrategyHint">预加载只覆盖当前视口及其下方 N 页，不提前跑整话。</p>
+
+        <div class="checks-grid">
+          <label class="check-row">
+            <input type="checkbox" id="autoTranslateOnScroll">
+            <span data-i18n="optAutoTranslateOnScroll">滚屏自动翻译</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="repairTimedOutImages">
+            <span data-i18n="optRepairTimedOutImages">原图加载超时时自动补图</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="translateSfx">
+            <span data-i18n="optTranslateSfx">翻译拟声词（SFX）</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="enableCache">
+            <span data-i18n="optEnableCache">启用本地缓存（IndexedDB）</span>
+          </label>
+          <label class="check-row check-span-full">
+            <input type="checkbox" id="autoFallback">
+            <span data-i18n="optAutoFallback">AI 失败时自动改用离线 OCR</span>
+          </label>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 data-i18n="optSecDisplay">显示与缓存</h2>
+        </div>
+
+        <div class="grid-2">
+          <div class="field">
+            <div class="label-row">
+              <label for="fontScale" data-i18n="optFontScale">译文字号缩放</label>
+              <span class="range-val" id="fontScaleVal">100%</span>
+            </div>
+            <input type="range" id="fontScale" min="70" max="150" step="5">
+          </div>
+          <div class="field">
+            <div class="label-row">
+              <label for="bubbleOpacity" data-i18n="optBubbleOpacity">气泡底色不透明度</label>
+              <span class="range-val" id="bubbleOpacityVal">99%</span>
+            </div>
+            <input type="range" id="bubbleOpacity" min="0.65" max="1" step="0.01">
+          </div>
+        </div>
+
+        <div class="checks-grid">
+          <label class="check-row">
+            <input type="checkbox" id="showBatchBadges">
+            <span data-i18n="optShowBatchBadges">显示批次角标</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="showMiniBar">
+            <span data-i18n="optShowMiniBar">显示页面悬浮条</span>
+          </label>
+        </div>
+
+        <div class="cache-row">
+          <span class="cache-detail" id="cacheDetail">当前缓存：0 批</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnClearCache" data-i18n="optBtnClearCache">清空缓存</button>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 data-i18n="optSecHosts">已授权网站</h2>
+        </div>
+        <p class="hint" data-i18n="optHostsHint">miwumh.com 与 *.bakamh.de 已默认支持；这里管理其他手动授权的站点和接口域名。</p>
+        <div id="extraHostsList" class="hosts-list"></div>
+      </section>
+    </main>
+
+    <footer class="save-bar">
+      <button type="button" class="btn btn-primary" id="btnSave" data-i18n="optBtnSave">立即保存</button>
+      <span class="save-hint" id="autoSaveStatus">修改会自动保存并同步</span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>
