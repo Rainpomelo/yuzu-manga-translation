@@ -1,13 +1,23 @@
 import { GEMINI_FALLBACK_SEED_MODELS, getFreeQuotaMeta } from '../shared/constants.js';
 import { DEFAULT_UI_LANG, normalizeUiLang, t } from '../shared/i18n.js';
 
-const EXPECTED_SW_VERSION = '1.3.1';
+const EXPECTED_SW_VERSION = '1.3.3';
+
+function clampInterval(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 800;
+  return Math.max(0, Math.min(30000, Math.round(n)));
+}
 const $ = id => document.getElementById(id);
 
 let currentUiLang = DEFAULT_UI_LANG;
 let latestRuntime = null;
 let latestCacheCount = 0;
 let latestHosts = [];
+let geminiKeys = [];
+let keyPoolState = { rrIndex: 0, keys: {} };
+let keyRowUiState = {}; // { [id]: { show: boolean, tempStatus?: { cls, text } } }
+let keyCountdownTimer = 0;
 let swMismatchVersion = null;
 let lastAutoSaveState = { kind: 'idle' };
 let lastGeminiMetaOverride = null;
@@ -116,8 +126,233 @@ function updateKeyToggleLabel(btnId, inputId) {
   $(btnId).textContent = tr(showing ? 'commonHide' : 'commonShow');
 }
 
+function getFirstValidGeminiKey() {
+  const found = geminiKeys.find(k => (k.key || '').trim());
+  return found ? found.key.trim() : '';
+}
+
+function getNormalizedKeysForSave() {
+  return geminiKeys.map((item, idx) => ({
+    id: item.id || `k_${Date.now().toString(36)}_${idx}`,
+    label: String(item.label || '').trim(),
+    key: String(item.key || '').trim()
+  }));
+}
+
+function formatCooldownShort(ms) {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min}m`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m ? `${h}h${m}m` : `${h}h`;
+}
+
+function computeKeyBadge(item) {
+  const ui = keyRowUiState[item.id];
+  if (ui?.tempStatus) return ui.tempStatus;
+  if (!(item.key || '').trim()) {
+    return { cls: '', text: tr('optGeminiKeyStatusEmpty'), title: '' };
+  }
+  const st = keyPoolState?.keys?.[item.id];
+  if (!st) return { cls: 'ok', text: tr('optGeminiKeyStatusReady'), title: '' };
+  if (st.cooldownKind === 'auth') {
+    return { cls: 'err', text: tr('optGeminiKeyStatusAuth'), title: st.cooldownReason || '' };
+  }
+  const remain = (st.cooldownUntil || 0) - Date.now();
+  if (remain > 0) {
+    const tStr = formatCooldownShort(remain);
+    const label = st.cooldownKind === 'rpd'
+      ? tr('optGeminiKeyStatusRpd', { time: tStr })
+      : tr('optGeminiKeyStatusCooldown', { time: tStr });
+    return { cls: 'warn', text: label, title: st.cooldownReason || '' };
+  }
+  return { cls: 'ok', text: tr('optGeminiKeyStatusReady'), title: '' };
+}
+
+function syncKeyCountdownTimer() {
+  const now = Date.now();
+  const hasCooling = geminiKeys.some(item => {
+    const st = keyPoolState?.keys?.[item.id];
+    return st && st.cooldownKind !== 'auth' && (st.cooldownUntil || 0) > now;
+  });
+  if (hasCooling && !keyCountdownTimer) {
+    keyCountdownTimer = setInterval(() => {
+      updateKeyStatusBadges();
+    }, 1000);
+  } else if (!hasCooling && keyCountdownTimer) {
+    clearInterval(keyCountdownTimer);
+    keyCountdownTimer = 0;
+  }
+}
+
+function updateKeyStatusBadges() {
+  const box = $('geminiKeysList');
+  if (!box) return;
+  for (const item of geminiKeys) {
+    const el = box.querySelector(`[data-key-status="${item.id}"]`);
+    if (!el) continue;
+    const badge = computeKeyBadge(item);
+    el.className = `key-status${badge.cls ? ` ${badge.cls}` : ''}`;
+    el.textContent = badge.text;
+    el.title = badge.title || '';
+  }
+  syncKeyCountdownTimer();
+}
+
+function renderGeminiKeysList() {
+  const box = $('geminiKeysList');
+  if (!box) return;
+  box.textContent = '';
+
+  if (!geminiKeys.length) {
+    const empty = document.createElement('div');
+    empty.className = 'keys-empty';
+    empty.textContent = tr('optGeminiKeysEmpty');
+    box.appendChild(empty);
+    syncKeyCountdownTimer();
+    return;
+  }
+
+  geminiKeys.forEach((item, idx) => {
+    if (!item.id) item.id = `k_${Date.now().toString(36)}_${idx}`;
+    const ui = keyRowUiState[item.id] || (keyRowUiState[item.id] = { show: false });
+
+    const row = document.createElement('div');
+    row.className = 'key-row';
+
+    const labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.className = 'key-label-input';
+    labelInput.value = item.label || '';
+    labelInput.placeholder = tr('optGeminiKeyLabelPlaceholder');
+    labelInput.addEventListener('input', () => {
+      item.label = labelInput.value;
+      queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, false);
+    });
+
+    const keyInput = document.createElement('input');
+    keyInput.type = ui.show ? 'text' : 'password';
+    keyInput.className = 'key-secret-input';
+    keyInput.value = item.key || '';
+    keyInput.placeholder = tr('optGeminiKeyPlaceholder');
+    keyInput.autocomplete = 'off';
+    keyInput.spellcheck = false;
+    const handleKeyEdit = (immediate) => {
+      item.key = keyInput.value.trim();
+      delete ui.tempStatus;
+      // 改密钥时清空本地旧失效提示
+      if (keyPoolState?.keys?.[item.id]) {
+        delete keyPoolState.keys[item.id];
+      }
+      updateSwitchToGeminiTip();
+      updateKeyStatusBadges();
+      queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, immediate);
+      if (item.key) scheduleAutoFetchModels(item.key);
+    };
+    keyInput.addEventListener('input', () => handleKeyEdit(false));
+    keyInput.addEventListener('change', () => handleKeyEdit(true));
+    keyInput.addEventListener('paste', () => {
+      setTimeout(() => {
+        item.key = keyInput.value.trim();
+        delete ui.tempStatus;
+        if (keyPoolState?.keys?.[item.id]) delete keyPoolState.keys[item.id];
+        updateSwitchToGeminiTip();
+        updateKeyStatusBadges();
+        queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, true);
+        if (item.key) autoFetchModelsForKey(item.key, true).catch(() => {});
+      }, 30);
+    });
+
+    const status = document.createElement('span');
+    status.dataset.keyStatus = item.id;
+    const badge = computeKeyBadge(item);
+    status.className = `key-status${badge.cls ? ` ${badge.cls}` : ''}`;
+    status.textContent = badge.text;
+    status.title = badge.title || '';
+
+    const actions = document.createElement('div');
+    actions.className = 'key-row-actions';
+
+    const btnToggle = document.createElement('button');
+    btnToggle.type = 'button';
+    btnToggle.className = 'btn btn-secondary btn-xs';
+    btnToggle.textContent = tr(ui.show ? 'commonHide' : 'commonShow');
+    btnToggle.addEventListener('click', () => {
+      ui.show = !ui.show;
+      keyInput.type = ui.show ? 'text' : 'password';
+      btnToggle.textContent = tr(ui.show ? 'commonHide' : 'commonShow');
+    });
+
+    const btnTest = document.createElement('button');
+    btnTest.type = 'button';
+    btnTest.className = 'btn btn-secondary btn-xs';
+    btnTest.textContent = tr('optBtnTest');
+    btnTest.addEventListener('click', async () => {
+      const apiKey = (item.key || '').trim();
+      if (!apiKey) {
+        setGeminiTest('err', 'optGeminiTestNeedKey');
+        return;
+      }
+      const keepCustomOpen = $('geminiModelSelect').value === '__custom__';
+      const selected = getSelectedGeminiModel();
+      if (/\s/.test(selected)) {
+        setGeminiTest('err', 'optGeminiTestSpaceErr', { model: selected });
+        return;
+      }
+      await queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave(), geminiModel: selected }, true);
+      btnTest.disabled = true;
+      ui.tempStatus = { cls: 'warn', text: tr('optGeminiKeyStatusTesting'), title: '' };
+      updateKeyStatusBadges();
+      try {
+        const res = await sendBg('TEST_CONNECTION', {
+          provider: 'gemini',
+          geminiApiKey: apiKey,
+          geminiKeyId: item.id,
+          geminiModel: selected
+        });
+        ui.tempStatus = { cls: 'ok', text: tr('optGeminiKeyStatusOk', { ms: res.latencyMs }), title: res.model };
+        const st = await sendBg('GET_RUNTIME_STATUS');
+        latestRuntime = { ...st.runtime, resolvedGeminiModel: res.model };
+        keyPoolState = st.keyPool || keyPoolState;
+        lastGeminiMetaOverride = null;
+        renderGeminiModelDropdown(latestRuntime.geminiModelsList, selected, latestRuntime, keepCustomOpen);
+        const key = !/flash/i.test(res.model) ? 'optGeminiTestOkSlow' : 'optGeminiTestOk';
+        setGeminiTest('ok', key, { model: `${item.label || `Key ${idx + 1}`} / ${res.model}`, ms: res.latencyMs });
+      } catch (err) {
+        delete ui.tempStatus;
+        const st = await sendBg('GET_RUNTIME_STATUS').catch(() => null);
+        if (st?.keyPool) keyPoolState = st.keyPool;
+        setGeminiTest('err', 'optGeminiTestFail', { error: `${item.label || `Key ${idx + 1}`}: ${err.message}` });
+      } finally {
+        btnTest.disabled = false;
+        updateKeyStatusBadges();
+      }
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'btn btn-secondary btn-xs';
+    btnDel.textContent = tr('commonRemove');
+    btnDel.addEventListener('click', () => {
+      geminiKeys = geminiKeys.filter(x => x.id !== item.id);
+      delete keyRowUiState[item.id];
+      renderGeminiKeysList();
+      updateSwitchToGeminiTip();
+      queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, true);
+    });
+
+    actions.append(btnToggle, btnTest, btnDel);
+    row.append(labelInput, keyInput, status, actions);
+    box.appendChild(row);
+  });
+
+  syncKeyCountdownTimer();
+}
+
 function updateSwitchToGeminiTip() {
-  const hasKey = !!$('geminiApiKey').value.trim();
+  const hasKey = !!getFirstValidGeminiKey();
   const isFallback = $('provider').value === 'fallback';
   $('switchToGeminiTip').classList.toggle('hidden', !(hasKey && isFallback));
 }
@@ -308,8 +543,8 @@ function applyI18n(modelOverride = null) {
     el.placeholder = tr(el.dataset.i18nPlaceholder);
   }
 
-  updateKeyToggleLabel('btnToggleGeminiKey', 'geminiApiKey');
   updateKeyToggleLabel('btnToggleOpenaiKey', 'openaiApiKey');
+  renderGeminiKeysList();
   renderCacheStats(latestCacheCount);
   renderSwMismatchBanner();
 
@@ -323,11 +558,23 @@ function applyI18n(modelOverride = null) {
   renderTestResult('openaiTestResult', lastOpenaiTestState);
 }
 
-function populate(settings, runtime, cache) {
+function populate(settings, runtime, cache, keyPool) {
   currentUiLang = normalizeUiLang(settings.uiLang);
   latestRuntime = runtime || null;
+  keyPoolState = keyPool || { rrIndex: 0, keys: {} };
 
-  $('geminiApiKey').value = settings.geminiApiKey || '';
+  if (Array.isArray(settings.geminiApiKeys) && settings.geminiApiKeys.length) {
+    geminiKeys = settings.geminiApiKeys.map((item, idx) => ({
+      id: item?.id || `k_${Date.now().toString(36)}_${idx}`,
+      label: item?.label || '',
+      key: item?.key || ''
+    }));
+  } else if (settings.geminiApiKey?.trim()) {
+    geminiKeys = [{ id: 'k_default', label: tr('optGeminiKeyDefaultName', { n: 1 }), key: settings.geminiApiKey.trim() }];
+  } else {
+    geminiKeys = [{ id: `k_${Date.now().toString(36)}_0`, label: tr('optGeminiKeyDefaultName', { n: 1 }), key: '' }];
+  }
+
   $('openaiBaseUrl').value = settings.openaiBaseUrl || 'https://api.openai.com/v1';
   $('openaiApiKey').value = settings.openaiApiKey || '';
   $('openaiModel').value = settings.openaiModel || '';
@@ -337,7 +584,7 @@ function populate(settings, runtime, cache) {
   $('targetLang').value = settings.targetLang || 'zh-CN';
   $('batchSize').value = settings.batchSize ?? 4;
   $('preloadPages').value = settings.preloadPages ?? 4;
-  $('minIntervalMs').value = settings.minIntervalMs ?? 3500;
+  $('minIntervalMs').value = settings.minIntervalMs ?? 800;
   $('maxImageWidth').value = settings.maxImageWidth ?? 960;
   $('jpegQuality').value = settings.jpegQuality ?? 0.86;
 
@@ -363,7 +610,7 @@ function populate(settings, runtime, cache) {
 function collectPayload() {
   return {
     uiLang: currentUiLang,
-    geminiApiKey: $('geminiApiKey').value.trim(),
+    geminiApiKeys: getNormalizedKeysForSave(),
     geminiModel: getSelectedGeminiModel(),
     openaiBaseUrl: $('openaiBaseUrl').value.trim(),
     openaiApiKey: $('openaiApiKey').value.trim(),
@@ -373,7 +620,7 @@ function collectPayload() {
     targetLang: $('targetLang').value,
     batchSize: Math.max(1, Math.min(6, Number($('batchSize').value) || 4)),
     preloadPages: Math.max(0, Math.min(24, Number($('preloadPages').value) || 0)),
-    minIntervalMs: Math.max(500, Math.min(30000, Number($('minIntervalMs').value) || 3500)),
+    minIntervalMs: clampInterval($('minIntervalMs').value),
     maxImageWidth: Math.max(640, Math.min(1280, Number($('maxImageWidth').value) || 960)),
     jpegQuality: Math.max(0.6, Math.min(0.95, Number($('jpegQuality').value) || 0.86)),
     autoTranslateOnScroll: $('autoTranslateOnScroll').checked,
@@ -456,7 +703,6 @@ function scheduleAutoFetchModels(apiKey) {
 }
 
 function bindEvents() {
-  bindToggleKey('btnToggleGeminiKey', 'geminiApiKey');
   bindToggleKey('btnToggleOpenaiKey', 'openaiApiKey');
 
   $('uiLang').addEventListener('change', (e) => {
@@ -465,25 +711,28 @@ function bindEvents() {
     queueAutoSave({ uiLang: currentUiLang }, true);
   });
 
-  $('geminiApiKey').addEventListener('input', () => {
-    const val = $('geminiApiKey').value.trim();
-    updateSwitchToGeminiTip();
-    queueAutoSave({ geminiApiKey: val }, false);
-    scheduleAutoFetchModels(val);
+  $('btnAddGeminiKey').addEventListener('click', () => {
+    const nextIdx = geminiKeys.length + 1;
+    const id = `k_${Date.now().toString(36)}_${nextIdx}`;
+    geminiKeys.push({ id, label: tr('optGeminiKeyDefaultName', { n: nextIdx }), key: '' });
+    renderGeminiKeysList();
+    const box = $('geminiKeysList');
+    const inputs = box.querySelectorAll('.key-secret-input');
+    if (inputs.length) inputs[inputs.length - 1].focus();
   });
-  $('geminiApiKey').addEventListener('change', () => {
-    const val = $('geminiApiKey').value.trim();
-    updateSwitchToGeminiTip();
-    queueAutoSave({ geminiApiKey: val }, true);
-    scheduleAutoFetchModels(val);
-  });
-  $('geminiApiKey').addEventListener('paste', () => {
-    setTimeout(() => {
-      const val = $('geminiApiKey').value.trim();
-      updateSwitchToGeminiTip();
-      queueAutoSave({ geminiApiKey: val }, true);
-      autoFetchModelsForKey(val, true).catch(() => {});
-    }, 30);
+
+  $('btnResetGeminiKeys').addEventListener('click', async () => {
+    try {
+      await sendBg('RESET_GEMINI_KEY_STATES');
+      keyPoolState = { rrIndex: keyPoolState.rrIndex || 0, keys: {} };
+      for (const id of Object.keys(keyRowUiState)) {
+        delete keyRowUiState[id].tempStatus;
+      }
+      updateKeyStatusBadges();
+      showToast(tr('optGeminiKeysResetDone'));
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   $('geminiModelSelect').addEventListener('change', (e) => {
@@ -505,7 +754,7 @@ function bindEvents() {
   bindAutoSaveField('targetLang', 'change', () => ({ targetLang: $('targetLang').value }));
   bindAutoSaveField('batchSize', 'change', () => ({ batchSize: Math.max(1, Math.min(6, Number($('batchSize').value) || 4)) }));
   bindAutoSaveField('preloadPages', 'change', () => ({ preloadPages: Math.max(0, Math.min(24, Number($('preloadPages').value) || 0)) }));
-  bindAutoSaveField('minIntervalMs', 'change', () => ({ minIntervalMs: Math.max(500, Math.min(30000, Number($('minIntervalMs').value) || 3500)) }));
+  bindAutoSaveField('minIntervalMs', 'change', () => ({ minIntervalMs: clampInterval($('minIntervalMs').value) }));
   bindAutoSaveField('maxImageWidth', 'change', () => ({ maxImageWidth: Math.max(640, Math.min(1280, Number($('maxImageWidth').value) || 960)) }));
   bindAutoSaveField('jpegQuality', 'change', () => ({ jpegQuality: Math.max(0.6, Math.min(0.95, Number($('jpegQuality').value) || 0.86)) }));
 
@@ -529,13 +778,13 @@ function bindEvents() {
 
   $('btnSwitchToGemini').addEventListener('click', async () => {
     $('provider').value = 'gemini';
-    await queueAutoSave({ provider: 'gemini', geminiApiKey: $('geminiApiKey').value.trim() }, true);
+    await queueAutoSave({ provider: 'gemini', geminiApiKeys: getNormalizedKeysForSave() }, true);
     showToast(tr('optToastSwitchedGemini'));
   });
 
   $('btnFetchModels').addEventListener('click', async () => {
-    const apiKey = $('geminiApiKey').value.trim();
-    await queueAutoSave({ geminiApiKey: apiKey }, true);
+    const apiKey = getFirstValidGeminiKey();
+    await queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, true);
     if (!apiKey) {
       setGeminiTest('err', 'optGeminiTestNeedKey');
       return;
@@ -551,14 +800,19 @@ function bindEvents() {
   });
 
   $('btnTestGemini').addEventListener('click', async () => {
-    const apiKey = $('geminiApiKey').value.trim();
+    const firstItem = geminiKeys.find(k => (k.key || '').trim());
+    const apiKey = firstItem ? firstItem.key.trim() : '';
     const keepCustomOpen = $('geminiModelSelect').value === '__custom__';
     const selected = getSelectedGeminiModel();
+    if (!apiKey) {
+      setGeminiTest('err', 'optGeminiTestNeedKey');
+      return;
+    }
     if (/\s/.test(selected)) {
       setGeminiTest('err', 'optGeminiTestSpaceErr', { model: selected });
       return;
     }
-    await queueAutoSave({ geminiApiKey: apiKey, geminiModel: selected }, true);
+    await queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave(), geminiModel: selected }, true);
     const labelModel = selected === 'auto' ? tr('optGeminiTestAutoLabel') : selected;
     setGeminiTest('pending', 'optGeminiTestRunning', { model: labelModel });
     const btn = $('btnTestGemini');
@@ -567,15 +821,23 @@ function bindEvents() {
       const res = await sendBg('TEST_CONNECTION', {
         provider: 'gemini',
         geminiApiKey: apiKey,
+        geminiKeyId: firstItem?.id || '',
         geminiModel: selected
       });
       const status = await sendBg('GET_RUNTIME_STATUS');
       latestRuntime = { ...status.runtime, resolvedGeminiModel: res.model };
+      keyPoolState = status.keyPool || keyPoolState;
       lastGeminiMetaOverride = null;
       renderGeminiModelDropdown(latestRuntime.geminiModelsList, selected, latestRuntime, keepCustomOpen);
+      updateKeyStatusBadges();
       const key = !/flash/i.test(res.model) ? 'optGeminiTestOkSlow' : 'optGeminiTestOk';
       setGeminiTest('ok', key, { model: res.model, ms: res.latencyMs });
     } catch (err) {
+      const status = await sendBg('GET_RUNTIME_STATUS').catch(() => null);
+      if (status?.keyPool) {
+        keyPoolState = status.keyPool;
+        updateKeyStatusBadges();
+      }
       setGeminiTest('err', 'optGeminiTestFail', { error: err.message });
     } finally {
       btn.disabled = false;
@@ -658,16 +920,17 @@ async function init() {
   bindEvents();
   const status = await sendBg('GET_RUNTIME_STATUS');
   swMismatchVersion = status.swVersion !== EXPECTED_SW_VERSION ? (status.swVersion || '') : null;
-  populate(status.settings, status.runtime, status.cache);
+  populate(status.settings, status.runtime, status.cache, status.keyPool);
 
   const stale = !status.runtime?.geminiModelsList?.length
     || (status.runtime?.geminiModelsFilterVer || 0) < 4
     || (Date.now() - (status.runtime?.geminiModelsFetchedAt || 0) > 24 * 3600 * 1000);
-  if (status.settings?.geminiApiKey?.trim()) {
+  const firstKey = getFirstValidGeminiKey();
+  if (firstKey) {
     if (stale) {
-      await autoFetchModelsForKey(status.settings.geminiApiKey.trim(), true);
+      await autoFetchModelsForKey(firstKey, true);
     } else {
-      lastFetchedKey = status.settings.geminiApiKey.trim();
+      lastFetchedKey = firstKey;
     }
   }
 }

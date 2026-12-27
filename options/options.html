@@ -14,7 +14,7 @@
         <div class="brand-text">
           <div class="title-row">
             <h1 data-i18n="optionsHeading">Yuzu Manga Translation</h1>
-            <span class="version-tag">v1.3.1</span>
+            <span class="version-tag">v1.3.3</span>
           </div>
           <p class="subtitle" data-i18n="optionsSubtitle">本地漫画翻译 · 密钥仅存于浏览器本地</p>
         </div>
@@ -41,10 +41,11 @@
         <p class="hint" data-i18n="optGeminiHint">直连 Google 官方接口，密钥仅保存在 chrome.storage.local。自动模式会在模型 404/429 时顺延尝试其他可用模型。</p>
 
         <div class="field">
-          <label for="geminiApiKey" data-i18n="optGeminiKeyLabel">API 密钥</label>
-          <div class="input-group">
-            <input type="password" id="geminiApiKey" placeholder="AIzaSy..." data-i18n-placeholder="optGeminiKeyPlaceholder" autocomplete="off" spellcheck="false">
-            <button type="button" class="btn btn-secondary" id="btnToggleGeminiKey">显示</button>
+          <label data-i18n="optGeminiKeyLabel">API 密钥列表（轮询平摊）</label>
+          <div id="geminiKeysList" class="keys-list"></div>
+          <div class="keys-actions">
+            <button type="button" class="btn btn-secondary btn-xs" id="btnAddGeminiKey" data-i18n="optGeminiBtnAddKey">+ 添加密钥</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="btnResetGeminiKeys" data-i18n="optGeminiBtnResetKeys">重置冷却状态</button>
           </div>
         </div>
 
@@ -156,7 +157,7 @@
           </div>
           <div class="field">
             <label for="minIntervalMs" data-i18n="optMinIntervalMs">AI 请求最小间隔（ms）</label>
-            <input type="number" id="minIntervalMs" min="500" max="30000" step="500">
+            <input type="number" id="minIntervalMs" min="0" max="30000" step="100">
           </div>
         </div>
 

@@ -1,8 +1,8 @@
-import { FREE_TIER_MODEL_QUOTAS, GEMINI_FALLBACK_SEED_MODELS, buildVisionPrompt, getFreeQuotaMeta, sortGeminiModels } from '../shared/constants.js';
-import { bumpDailyCounter, getRuntimeState, getSettings, patchRuntimeState, updateSettings } from '../shared/storage.js';
+import { FREE_TIER_MODEL_QUOTAS, GEMINI_FALLBACK_SEED_MODELS, buildVisionPrompt, getActiveGeminiKeys, getFreeQuotaMeta, sortGeminiModels } from '../shared/constants.js';
+import { bumpDailyCounter, getKeyPoolState, getRuntimeState, getSettings, patchKeyState, patchRuntimeState, resetKeyPoolStates, saveKeyPoolState, updateSettings } from '../shared/storage.js';
 import { buildCacheKey, clearCache, getCacheStats, getCachedBatch, setCachedBatch } from '../shared/cache.js';
 
-const SW_BUILD_VERSION = '1.3.1';
+const SW_BUILD_VERSION = '1.3.3';
 const EXTRA_SCRIPT_PREFIX = 'mct-extra-';
 let creatingOffscreenPromise = null;
 let cloudQueueChain = Promise.resolve();
@@ -210,6 +210,40 @@ async function callOffscreen(type, payload) {
   return res.data;
 }
 
+function buildGeminiThinkingConfig(model) {
+  const low = String(model || '').toLowerCase();
+  if (/^gemini-2\.5-pro/.test(low)) return null;
+  if (/^gemini-2\.5-/.test(low)) return { thinkingBudget: 0 };
+  if (/^gemini-[34]|^gemma-4/.test(low)) return { thinkingLevel: 'MINIMAL' };
+  return null;
+}
+
+function isThinkingParamError(status, detail) {
+  return status === 400 && /thinking|reasoning|unknown|unsupported|invalid.*field|extra.*field|unrecognized/i.test(String(detail || ''));
+}
+
+async function fetchOpenAIChatWithNoThinking(url, headers, bodyObj, timeoutMs) {
+  // 默认对所有 OpenAI 兼容模型尝试关闭思考链（DeepSeek / 智谱等官方均支持 thinking.type = 'disabled'）
+  const withThinkingOff = { ...bodyObj, thinking: { type: 'disabled' } };
+  const res = await fetchWithTimeout(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(withThinkingOff)
+  }, timeoutMs);
+  if (res.status === 400) {
+    const errText = await res.clone().text().catch(() => '');
+    const detail = extractApiErrorDetail(errText);
+    if (isThinkingParamError(400, detail || errText)) {
+      return await fetchWithTimeout(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyObj)
+      }, timeoutMs);
+    }
+  }
+  return res;
+}
+
 function extractJsonText(rawText) {
   const cleaned = String(rawText || '').trim();
   if (!cleaned) return '';
@@ -342,9 +376,144 @@ function extractApiErrorDetail(rawText) {
   }
 }
 
-async function callGeminiVision(settings, stitched) {
-  const apiKey = settings.geminiApiKey?.trim();
-  if (!apiKey) {
+function formatWaitBrief(ms) {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min}m`;
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return m ? `${h}h${m}m` : `${h}h`;
+}
+
+function getNextPacificMidnightMs(nowMs = Date.now()) {
+  // Gemini RPD 按美西时间 (America/Los_Angeles) 午夜重置，自动兼容 PST (UTC-8) 与 PDT (UTC-7)
+  const partsOf = (ms) => {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false
+    });
+    const map = {};
+    for (const p of fmt.formatToParts(new Date(ms))) {
+      map[p.type] = p.value;
+    }
+    return {
+      y: Number(map.year),
+      m: Number(map.month),
+      d: Number(map.day),
+      h: Number(map.hour === '24' ? '0' : map.hour),
+      min: Number(map.minute),
+      s: Number(map.second)
+    };
+  };
+  const nowPt = partsOf(nowMs);
+  const nextUtcGuess = Date.UTC(nowPt.y, nowPt.m - 1, nowPt.d + 1, 8, 0, 5);
+  // 校准夏令时偏差：检查猜测时刻在美西的小时数，若为 01:xx 则回退 1 小时至 00:xx
+  const guessPt = partsOf(nextUtcGuess);
+  let target = nextUtcGuess;
+  if (guessPt.h === 1) target -= 3600 * 1000;
+  else if (guessPt.h === 23) target += 3600 * 1000;
+  if (target <= nowMs) target += 24 * 3600 * 1000;
+  return target;
+}
+
+// 按 Google 官方 google.rpc.Status / QuotaFailure / RetryInfo 精准判定 RPM / TPM / RPD 冷却
+function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 0) {
+  const now = Date.now();
+  const detail = extractApiErrorDetail(rawText);
+  if (status === 401 || status === 403) {
+    return {
+      cooldownKind: 'auth',
+      cooldownUntil: 0,
+      cooldownHits: 0,
+      cooldownReason: detail || `HTTP ${status}`
+    };
+  }
+
+  let quotaId = '';
+  let quotaValue = '';
+  let retryDelayMs = 0;
+  let parsedMsg = detail;
+
+  try {
+    const j = JSON.parse(rawText);
+    const errObj = j?.error || {};
+    if (errObj.message) parsedMsg = String(errObj.message).replace(/\s+/g, ' ').trim().slice(0, 140);
+    const details = Array.isArray(errObj.details) ? errObj.details : [];
+    for (const d of details) {
+      if (d?.['@type']?.includes('QuotaFailure') && Array.isArray(d.violations)) {
+        for (const v of d.violations) {
+          if (v?.quotaId && !quotaId) quotaId = String(v.quotaId);
+          if (v?.quotaValue !== undefined && !quotaValue) quotaValue = String(v.quotaValue);
+        }
+      }
+      if (d?.['@type']?.includes('RetryInfo') && d?.retryDelay) {
+        const dm = String(d.retryDelay).match(/(\d+(?:\.\d+)?)s/i);
+        if (dm) retryDelayMs = Math.ceil(parseFloat(dm[1]) * 1000);
+      }
+    }
+  } catch {
+    // 非 JSON 响应继续走正则兜底
+  }
+
+  const combinedText = `${quotaId} ${parsedMsg} ${rawText || ''}`;
+
+  // 1) 优先判 RPD 日限额或 quotaValue=0（Google 在 RPD 429 里也会附带短 retryDelay，不能先信 retryDelay）
+  if (/PerDay|Daily|per\s*day|rpd/i.test(quotaId || '') || /per\s*day|daily\s*limit|requests\s*per\s*day/i.test(parsedMsg)) {
+    return {
+      cooldownKind: 'rpd',
+      cooldownUntil: getNextPacificMidnightMs(now),
+      cooldownHits: 0,
+      cooldownReason: parsedMsg || quotaId || 'RPD daily limit'
+    };
+  }
+  if (quotaValue === '0' || /limit:\s*0\b/i.test(combinedText)) {
+    return {
+      cooldownKind: 'rpd',
+      cooldownUntil: getNextPacificMidnightMs(now),
+      cooldownHits: 0,
+      cooldownReason: '该密钥当前层级无此模型额度 (limit: 0)'
+    };
+  }
+
+  // 2) 短限流（RPM / TPM / 503）：优先用 RetryInfo.retryDelay，其次 Retry-After 头，再其次错误文案里的秒数
+  if (!retryDelayMs) {
+    const raSec = Number(retryAfterHeader || 0);
+    if (raSec > 0) retryDelayMs = Math.ceil(raSec * 1000);
+  }
+  if (!retryDelayMs) {
+    const msgMatch = combinedText.match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i)
+      || combinedText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+    if (msgMatch) retryDelayMs = Math.ceil(parseFloat(msgMatch[1]) * 1000);
+  }
+
+  const nextHits = (Number(prevHits) || 0) + 1;
+  const kind = /InputTokens|TokensPerMinute|TPM/i.test(combinedText) ? 'tpm' : 'rpm';
+  let waitMs;
+  if (retryDelayMs > 0) {
+    // 按官方提示时间 + 1.5s 安全缓冲（带少量随机抖动防齐撞边界）
+    waitMs = retryDelayMs + 1500 + Math.floor(Math.random() * 500);
+  } else {
+    // 无 retryDelay 时截断指数退避：5s → 10s → 20s → 40s → 60s
+    waitMs = Math.min(60000, 5000 * Math.pow(2, Math.max(0, nextHits - 1))) + Math.floor(Math.random() * 1000);
+  }
+  return {
+    cooldownKind: kind,
+    cooldownUntil: now + waitMs,
+    cooldownHits: nextHits,
+    cooldownReason: parsedMsg || quotaId || `HTTP ${status}`
+  };
+}
+
+async function callGeminiVision(settings, stitched, perKeyMinInterval = 0) {
+  const keys = getActiveGeminiKeys(settings);
+  if (!keys.length) {
     throw makeTypedError('NO_KEY', '未配置 Gemini API 密钥');
   }
   const prompt = buildVisionPrompt(
@@ -355,14 +524,65 @@ async function callGeminiVision(settings, stitched) {
     stitched.height
   );
 
-  const deadline = Date.now() + 42000;
+  let poolState = await getKeyPoolState();
+  const nowStart = Date.now();
+  const total = keys.length;
+  const startIdx = ((poolState.rrIndex % total) + total) % total;
 
-  const attempt = async (model) => {
+  // 按轮询顺序挑出当前可用的 Key
+  const readyOrder = [];
+  let earliestWait = Infinity;
+  let allAuthBad = true;
+  for (let offset = 0; offset < total; offset++) {
+    const idx = (startIdx + offset) % total;
+    const entry = keys[idx];
+    const st = poolState.keys[entry.id];
+    if (st?.cooldownKind === 'auth') {
+      continue;
+    }
+    allAuthBad = false;
+    const remain = (st?.cooldownUntil || 0) - nowStart;
+    if (remain > 0) {
+      if (remain < earliestWait) earliestWait = remain;
+      continue;
+    }
+    readyOrder.push({ idx, entry });
+  }
+
+  if (!readyOrder.length) {
+    if (allAuthBad) {
+      throw makeTypedError('AUTH', '所有 Gemini 密钥均无效或被拒绝，请检查设置');
+    }
+    throw makeTypedError('RATE_LIMIT', `所有 Gemini 密钥当前均受限（最早约 ${formatWaitBrief(earliestWait)} 后恢复）`);
+  }
+
+  // 立即推进轮询游标，确保下一批默认先走下一条 Key
+  poolState.rrIndex = (readyOrder[0].idx + 1) % total;
+  await saveKeyPoolState(poolState);
+
+  const deadline = Date.now() + 42000;
+  let modelChain = await getGeminiCandidateChain(settings, false);
+  let activeModel = modelChain[0];
+  let refreshedModels = false;
+
+  const attemptSingle = async (entry, model) => {
     const remaining = deadline - Date.now();
     if (remaining < 3000) {
       throw makeTypedError('TIMEOUT', `${model}: 总耗时已达上限`);
     }
-    const perCallTimeout = Math.min(18000, remaining);
+    // 单 Key 独立节奏控制（切到另一条空闲 Key 时无需干等上一条 Key 的冷却）
+    const st = poolState.keys[entry.id] || {};
+    const qMeta = getFreeQuotaMeta(model);
+    const modelMin = qMeta?.rpm > 0 ? Math.ceil(60000 / qMeta.rpm) + 200 : 0;
+    const minGap = Math.max(perKeyMinInterval, modelMin);
+    const gapWait = (st.lastRequestAt || 0) + minGap - Date.now();
+    if (gapWait > 0) {
+      await sleep(Math.min(gapWait, Math.max(0, remaining - 4000)));
+    }
+    poolState = await patchKeyState(entry.id, { lastRequestAt: Date.now() });
+
+    const callLeft = deadline - Date.now();
+    const perCallTimeout = Math.min(18000, Math.max(3000, callLeft));
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const body = {
       contents: [
@@ -391,10 +611,9 @@ async function callGeminiVision(settings, stitched) {
                 properties: {
                   box_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
                   type: { type: 'STRING', enum: ['dialogue', 'narration', 'sfx'] },
-                  source: { type: 'STRING' },
                   translation: { type: 'STRING' }
                 },
-                required: ['box_2d', 'type', 'source', 'translation']
+                required: ['box_2d', 'type', 'translation']
               }
             }
           },
@@ -403,25 +622,52 @@ async function callGeminiVision(settings, stitched) {
       }
     };
 
-    const res = await fetchWithTimeout(url, {
+    const thinkingConfig = buildGeminiThinkingConfig(model);
+    if (thinkingConfig) {
+      body.generationConfig.thinkingConfig = thinkingConfig;
+    }
+
+    let res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
+        'x-goog-api-key': entry.key
       },
       body: JSON.stringify(body)
     }, perCallTimeout);
+
+    if (thinkingConfig && res.status === 400) {
+      const errText = await res.clone().text().catch(() => '');
+      const detail = extractApiErrorDetail(errText);
+      if (isThinkingParamError(400, detail || errText)) {
+        delete body.generationConfig.thinkingConfig;
+        res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': entry.key
+          },
+          body: JSON.stringify(body)
+        }, perCallTimeout);
+      }
+    }
 
     if (res.status === 404) {
       throw makeTypedError('MODEL_NOT_FOUND', `模型 ${model} 不存在或已下线`);
     }
     if (res.status === 401 || res.status === 403) {
-      throw makeTypedError('AUTH', `Gemini 密钥无效 (HTTP ${res.status})`);
+      const errText = await res.text().catch(() => '');
+      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits);
+      poolState = await patchKeyState(entry.id, cool);
+      throw makeTypedError('AUTH', `${entry.label}: 密钥无效 (HTTP ${res.status})`);
     }
     if (res.status === 429 || res.status === 503) {
-      const ra = Number(res.headers.get('retry-after') || 0);
-      const waitMs = ra > 0 ? Math.min(8000, ra * 1000) : 2500;
-      throw makeTypedError('RATE_LIMIT', `${model} 限流/繁忙 (HTTP ${res.status})`, waitMs);
+      const errText = await res.text().catch(() => '');
+      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits);
+      poolState = await patchKeyState(entry.id, cool);
+      const waitBrief = formatWaitBrief(Math.max(1000, cool.cooldownUntil - Date.now()));
+      const kindLabel = cool.cooldownKind === 'rpd' ? '日限额已满' : (cool.cooldownKind === 'tpm' ? 'TPM 限流' : 'RPM 限流/繁忙');
+      throw makeTypedError('RATE_LIMIT', `${entry.label}: ${kindLabel} (HTTP ${res.status}, 冷却 ${waitBrief})`);
     }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -429,7 +675,7 @@ async function callGeminiVision(settings, stitched) {
       if (/SAFETY|PROHIBITED|BLOCK/i.test(detail || errText)) {
         throw makeTypedError('SAFETY', `触发安全拦截${detail ? `：${detail}` : ''}`);
       }
-      throw makeTypedError('NETWORK', `${model} HTTP ${res.status}${detail ? `：${detail}` : ''}`);
+      throw makeTypedError('NETWORK', `${entry.label}/${model} HTTP ${res.status}${detail ? `：${detail}` : ''}`);
     }
 
     const data = await res.json();
@@ -451,48 +697,48 @@ async function callGeminiVision(settings, stitched) {
     } catch {
       throw makeTypedError('NETWORK', `${model} 返回了无效 JSON`);
     }
+    // 成功后清理该 Key 的旧冷却标记
+    poolState = await patchKeyState(entry.id, { cooldownUntil: 0, cooldownKind: '', cooldownHits: 0, cooldownReason: '' });
     return {
       model,
       items: normalizeItems(parsed, stitched.width, stitched.height, settings.translateSfx)
     };
   };
 
-  let chain = await getGeminiCandidateChain(settings, false);
   let lastErr = null;
-  let refreshedOnce = false;
-
-  for (let i = 0; i < chain.length; i++) {
-    const model = chain[i];
+  for (let i = 0; i < readyOrder.length; i++) {
+    const { entry } = readyOrder[i];
     try {
-      const res = await attempt(model);
-      await patchRuntimeState({ resolvedGeminiModel: model, lastError: '' });
+      const res = await attemptSingle(entry, activeModel);
+      await patchRuntimeState({ resolvedGeminiModel: activeModel, lastError: '' });
       return res;
     } catch (err) {
       lastErr = err;
-      // 密钥错误或安全拦截不换模型盲试
-      if (err.code === 'AUTH' || err.code === 'SAFETY' || err.code === 'NO_KEY') {
+      if (err.code === 'SAFETY' || err.code === 'NO_KEY') {
         throw err;
       }
-      // 模型 404 时尝试刷新一次官方模型列表
-      if (err.code === 'MODEL_NOT_FOUND' && !refreshedOnce && settings.geminiModel === 'auto') {
-        refreshedOnce = true;
-        chain = (await getGeminiCandidateChain(settings, true)).filter(m => m !== model);
-        i = -1;
-        continue;
+      // 仅当模型 404 时才顺延刷新一次模型（不因单个 Key 限流而在同 Key 上乱换模型）
+      if (err.code === 'MODEL_NOT_FOUND' && !refreshedModels && settings.geminiModel === 'auto') {
+        refreshedModels = true;
+        modelChain = (await getGeminiCandidateChain({ ...settings, geminiApiKey: entry.key }, true)).filter(m => m !== activeModel);
+        if (modelChain.length) {
+          activeModel = modelChain[0];
+          i -= 1;
+          continue;
+        }
       }
-      // 429 / 503 / 超时 / 404 顺延试下一个可用模型（总预算 <= 42s）
-      if (i < chain.length - 1 && (deadline - Date.now()) > 4000) {
-        await sleep(Math.min(1200, err.retryAfterMs || 500));
+      // 429 / 503 / 401 / 403 / 超时：立刻切下一条可用密钥；全部受限则直接报错提示
+      if (i < readyOrder.length - 1 && (deadline - Date.now()) > 4000) {
         continue;
       }
       break;
     }
   }
 
-  if (lastErr?.code === 'RATE_LIMIT') {
-    await patchRuntimeState({ cooldownUntil: Date.now() + 8000, lastError: lastErr.message });
+  if (readyOrder.length > 1 && lastErr && (lastErr.code === 'RATE_LIMIT' || lastErr.code === 'AUTH')) {
+    throw makeTypedError(lastErr.code, `所有可用 Gemini 密钥均受限或失效（最后：${lastErr.message}）`);
   }
-  throw lastErr || makeTypedError('NETWORK', '所有可用 Flash 模型均请求失败');
+  throw lastErr || makeTypedError('NETWORK', '所有 Gemini 密钥均请求失败');
 }
 
 async function callOpenAIVision(settings, stitched) {
@@ -519,26 +765,22 @@ async function callOpenAIVision(settings, stitched) {
     headers.Authorization = `Bearer ${settings.openaiApiKey.trim()}`;
   }
 
-  const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            {
-              type: 'image_url',
-              image_url: { url: `data:${stitched.mimeType};base64,${stitched.base64}` }
-            }
-          ]
-        }
-      ]
-    })
-  }, 20000);
+  const res = await fetchOpenAIChatWithNoThinking(`${baseUrl}/chat/completions`, headers, {
+    model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          {
+            type: 'image_url',
+            image_url: { url: `data:${stitched.mimeType};base64,${stitched.base64}` }
+          }
+        ]
+      }
+    ]
+  }, 30000);
 
   if (res.status === 401 || res.status === 403) {
     throw makeTypedError('AUTH', `接口鉴权失败 (HTTP ${res.status})`);
@@ -568,7 +810,7 @@ async function callOpenAIVision(settings, stitched) {
 function runCloudQueued(minIntervalMs, task) {
   const enqueuedAt = Date.now();
   const job = cloudQueueChain.then(async () => {
-    if (Date.now() - enqueuedAt > 20000) {
+    if (Date.now() - enqueuedAt > 35000) {
       throw makeTypedError('RATE_LIMIT', '前序请求排队过久，已跳过本批避免卡死');
     }
     const rt = await getRuntimeState();
@@ -655,22 +897,13 @@ async function handleTranslateBatch(payload) {
       ({ items, engineUsed, modelUsed, reason } = await runFallback('手动'));
     } else {
       try {
-        // 根据当前模型实际免费 RPM 自动抬高最小间隔（例如 5 RPM 模型至少 12.2s，15 RPM 不低于用户设置）
-        let effectiveInterval = settings.minIntervalMs;
-        if (primaryEngine === 'gemini') {
-          const rtNow = await getRuntimeState();
-          const activeId = (settings.geminiModel && settings.geminiModel !== 'auto')
-            ? settings.geminiModel
-            : (rtNow.resolvedGeminiModel || '');
-          const qMeta = getFreeQuotaMeta(activeId);
-          if (qMeta?.rpm > 0) {
-            effectiveInterval = Math.max(effectiveInterval, Math.ceil(60000 / qMeta.rpm) + 200);
-          }
-        }
-        const cloudRes = await runCloudQueued(effectiveInterval, async () => {
+        // 通用间隔允许设为 0；Gemini 由 callGeminiVision 按每条 Key 独立计时，避免切号被全局等待拖慢
+        const configured = Number(settings.minIntervalMs);
+        const effectiveInterval = Number.isFinite(configured) ? Math.max(0, configured) : 800;
+        const cloudRes = await runCloudQueued(primaryEngine === 'gemini' ? 0 : effectiveInterval, async () => {
           return primaryEngine === 'openai'
             ? await callOpenAIVision(settings, stitched)
-            : await callGeminiVision(settings, stitched);
+            : await callGeminiVision(settings, stitched, effectiveInterval);
         });
         items = await callOffscreen('SAMPLE_STYLES', {
           stitchId: stitched.stitchId,
@@ -737,21 +970,17 @@ async function handleTranslateBatch(payload) {
 }
 
 async function handleTestConnection(payload) {
-  const { provider, geminiApiKey, geminiModel, openaiBaseUrl, openaiApiKey, openaiModel } = payload;
+  const { provider, geminiApiKey, geminiKeyId, geminiModel, openaiBaseUrl, openaiApiKey, openaiModel } = payload;
   const started = Date.now();
   if (provider === 'openai') {
     const baseUrl = (openaiBaseUrl || '').trim().replace(/\/+$/, '');
     if (!baseUrl) throw new Error('请先填写接口地址');
     const headers = { 'Content-Type': 'application/json' };
     if (openaiApiKey?.trim()) headers.Authorization = `Bearer ${openaiApiKey.trim()}`;
-    const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: (openaiModel || '').trim(),
-        max_tokens: 16,
-        messages: [{ role: 'user', content: 'Reply OK' }]
-      })
+    const res = await fetchOpenAIChatWithNoThinking(`${baseUrl}/chat/completions`, headers, {
+      model: (openaiModel || '').trim(),
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'Reply OK' }]
     }, 15000);
     if (!res.ok) {
       const detail = extractApiErrorDetail(await res.text().catch(() => ''));
@@ -776,17 +1005,41 @@ async function handleTestConnection(payload) {
   // 只测当前选中的这 1 个模型，8 秒超时，立即返回明确结果
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   const testWork = async () => {
-    const res = await fetchWithTimeout(url, {
+    const genConfig = { maxOutputTokens: 16, temperature: 0 };
+    const thinkingConfig = buildGeminiThinkingConfig(model);
+    if (thinkingConfig) genConfig.thinkingConfig = thinkingConfig;
+    const reqBody = {
+      contents: [{ parts: [{ text: 'Reply OK' }] }],
+      generationConfig: genConfig
+    };
+    let res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: 'Reply OK' }] }],
-        generationConfig: { maxOutputTokens: 16, temperature: 0 }
-      })
+      body: JSON.stringify(reqBody)
     }, 8000);
+    if (thinkingConfig && res.status === 400) {
+      const errText = await res.clone().text().catch(() => '');
+      if (isThinkingParamError(400, extractApiErrorDetail(errText) || errText)) {
+        delete reqBody.generationConfig.thinkingConfig;
+        res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify(reqBody)
+        }, 8000);
+      }
+    }
     if (!res.ok) {
-      const detail = extractApiErrorDetail(await res.text().catch(() => ''));
+      const errText = await res.text().catch(() => '');
+      const detail = extractApiErrorDetail(errText);
+      if (geminiKeyId && (res.status === 401 || res.status === 403 || res.status === 429 || res.status === 503)) {
+        const curPool = await getKeyPoolState();
+        const prevHits = curPool.keys[geminiKeyId]?.cooldownHits || 0;
+        await patchKeyState(geminiKeyId, computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), prevHits));
+      }
       throw new Error(`${model}: HTTP ${res.status}${detail ? `：${detail}` : ''}`);
+    }
+    if (geminiKeyId) {
+      await patchKeyState(geminiKeyId, { cooldownUntil: 0, cooldownKind: '', cooldownHits: 0, cooldownReason: '' });
     }
     await patchRuntimeState({ resolvedGeminiModel: model, lastError: '' });
     return { model, latencyMs: Date.now() - started };
@@ -810,10 +1063,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const prev = await getSettings();
           const patch = msg.payload || {};
           const next = await updateSettings(patch);
+          const prevKeysSig = JSON.stringify(getActiveGeminiKeys(prev).map(x => [x.id, x.key]));
+          const nextKeysSig = JSON.stringify(getActiveGeminiKeys(next).map(x => [x.id, x.key]));
           const modelChanged = patch.geminiModel !== undefined && patch.geminiModel !== prev.geminiModel;
-          const keyChanged = patch.geminiApiKey !== undefined && patch.geminiApiKey.trim() !== (prev.geminiApiKey || '').trim();
+          const keyChanged = prevKeysSig !== nextKeysSig;
           if (modelChanged || keyChanged) {
             await patchRuntimeState({ resolvedGeminiModel: '' });
+          }
+          if (keyChanged) {
+            const pool = await getKeyPoolState();
+            const prevById = new Map((prev.geminiApiKeys || []).map(x => [x.id, String(x.key || '').trim()]));
+            const nextIds = new Set(getActiveGeminiKeys(next).map(x => x.id));
+            let changed = false;
+            for (const id of Object.keys(pool.keys)) {
+              const newEntry = (next.geminiApiKeys || []).find(x => x.id === id);
+              if (!nextIds.has(id) || (prevById.has(id) && prevById.get(id) !== String(newEntry?.key || '').trim())) {
+                delete pool.keys[id];
+                changed = true;
+              }
+            }
+            if (changed) await saveKeyPoolState(pool);
           }
           const tabs = await chrome.tabs.query({});
           for (const t of tabs) {
@@ -823,12 +1092,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           break;
         }
         case 'GET_RUNTIME_STATUS': {
-          const [settings, runtime, cache] = await Promise.all([
+          const [settings, runtime, cache, keyPool] = await Promise.all([
             getSettings(),
             getRuntimeState(),
-            getCacheStats()
+            getCacheStats(),
+            getKeyPoolState()
           ]);
-          sendResponse({ ok: true, data: { swVersion: SW_BUILD_VERSION, settings, runtime, cache } });
+          sendResponse({ ok: true, data: { swVersion: SW_BUILD_VERSION, settings, runtime, cache, keyPool } });
+          break;
+        }
+        case 'RESET_GEMINI_KEY_STATES': {
+          const keyPool = await resetKeyPoolStates();
+          sendResponse({ ok: true, data: keyPool });
           break;
         }
         case 'GET_CACHE_STATS':

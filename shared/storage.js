@@ -5,6 +5,7 @@ const MODELS_KEY = 'mct_gemini_models';
 const RESOLVED_MODEL_KEY = 'mct_resolved_model';
 const USAGE_KEY = 'mct_usage';
 const THROTTLE_KEY = 'mct_throttle';
+const KEY_STATES_KEY = 'mct_key_states';
 const LEGACY_RUNTIME_KEY = 'mct_runtime';
 
 export async function getSettings() {
@@ -22,11 +23,21 @@ export async function getSettings() {
     if (prevVer < 3) {
       if (saved.batchSize === undefined || saved.batchSize === 4) merged.batchSize = 5;
       if (saved.preloadPages === undefined || saved.preloadPages === 4) merged.preloadPages = 5;
-      if (saved.minIntervalMs === undefined || saved.minIntervalMs === 3500) merged.minIntervalMs = 4500;
       if (saved.maxImageWidth === undefined || saved.maxImageWidth === 960) merged.maxImageWidth = 880;
       if (saved.jpegQuality === undefined || saved.jpegQuality === 0.86) merged.jpegQuality = 0.82;
     }
+    // v3 -> v4：Gemini 免费层已有自动 RPM 间隔保护，把仍停在旧默认 4500ms 的通用间隔降到 800ms，避免拖慢高速/OpenAI 兼容接口
+    if (prevVer < 4) {
+      if (saved.minIntervalMs === undefined || saved.minIntervalMs === 3500 || saved.minIntervalMs === 4500) {
+        merged.minIntervalMs = 800;
+      }
+    }
     merged.settingsVersion = SETTINGS_VERSION;
+    await chrome.storage.local.set({ [STORAGE_KEY]: merged });
+  }
+  if (!Array.isArray(merged.geminiApiKeys) || (!merged.geminiApiKeys.length && merged.geminiApiKey?.trim())) {
+    const legacyKey = String(merged.geminiApiKey || '').trim();
+    merged.geminiApiKeys = legacyKey ? [{ id: 'k_default', label: 'Key 1', key: legacyKey }] : [];
     await chrome.storage.local.set({ [STORAGE_KEY]: merged });
   }
   return merged;
@@ -35,8 +46,55 @@ export async function getSettings() {
 export async function updateSettings(patch) {
   const current = await getSettings();
   const next = { ...current, ...patch, settingsVersion: SETTINGS_VERSION };
+  if (patch.geminiApiKeys !== undefined) {
+    const cleaned = (Array.isArray(patch.geminiApiKeys) ? patch.geminiApiKeys : [])
+      .map((item, idx) => ({
+        id: String(item?.id || `k_${Date.now().toString(36)}_${idx}`),
+        label: String(item?.label || '').trim(),
+        key: String(item?.key || '').trim()
+      }));
+    next.geminiApiKeys = cleaned;
+    const firstValid = cleaned.find(x => x.key);
+    next.geminiApiKey = firstValid ? firstValid.key : '';
+  } else if (patch.geminiApiKey !== undefined && !Array.isArray(current.geminiApiKeys)) {
+    const k = String(patch.geminiApiKey || '').trim();
+    next.geminiApiKeys = k ? [{ id: 'k_default', label: 'Key 1', key: k }] : [];
+  }
   await chrome.storage.local.set({ [STORAGE_KEY]: next });
   return next;
+}
+
+export async function getKeyPoolState() {
+  const data = await chrome.storage.local.get(KEY_STATES_KEY);
+  const raw = data[KEY_STATES_KEY] || {};
+  return {
+    rrIndex: Number.isInteger(raw.rrIndex) ? raw.rrIndex : 0,
+    keys: (raw.keys && typeof raw.keys === 'object') ? raw.keys : {}
+  };
+}
+
+export async function saveKeyPoolState(state) {
+  await chrome.storage.local.set({
+    [KEY_STATES_KEY]: {
+      rrIndex: Number.isInteger(state?.rrIndex) ? state.rrIndex : 0,
+      keys: (state?.keys && typeof state.keys === 'object') ? state.keys : {}
+    }
+  });
+}
+
+export async function patchKeyState(keyId, patch) {
+  if (!keyId) return getKeyPoolState();
+  const pool = await getKeyPoolState();
+  const prev = pool.keys[keyId] || {};
+  pool.keys[keyId] = { ...prev, ...patch };
+  await saveKeyPoolState(pool);
+  return pool;
+}
+
+export async function resetKeyPoolStates() {
+  const pool = await getKeyPoolState();
+  await saveKeyPoolState({ rrIndex: pool.rrIndex, keys: {} });
+  return { rrIndex: pool.rrIndex, keys: {} };
 }
 
 /**

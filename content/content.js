@@ -23,7 +23,7 @@
     overlayRoot: null,
     miniBar: null,
     activeCount: 0,
-    maxConcurrent: 1, // 严格串行，不抢原网页图床带宽、不撞限流
+    maxConcurrent: 2, // 允许提前拉取并拼接下一批图片（云端 AI 请求仍由后台队列严格单并发排队）
     layoutRaf: 0,
     rescanTimer: 0,
     scrollTimer: 0,
@@ -554,10 +554,12 @@
     );
     if (!candidates.length) return;
 
-    // 从当前屏开始按顺序翻（再往后预加载）
+    // 从当前屏开始按顺序翻（同时最多推进 2 批，隐藏下一批拉图/拼图耗时）
     candidates.sort((a, b) => a.startIdx - b.startIdx);
-    const next = candidates[0];
-    translateBatch(next, { skipCache: !!(opts.skipCache || next.skipCacheOnce) });
+    while (state.activeCount < state.maxConcurrent && candidates.length) {
+      const next = candidates.shift();
+      translateBatch(next, { skipCache: !!(opts.skipCache || next.skipCacheOnce) });
+    }
   }
 
   async function ensureBatchImagesReady(batch) {
@@ -567,11 +569,11 @@
       if (isSlotTimedOutOrBroken(im)) continue;
       const hasHttpSrc = /^https?:/i.test(im.currentSrc || im.src || '');
       const hasDataSrc = /^https?:/i.test(im.getAttribute('data-src') || im.getAttribute('data-original') || '');
-      if (!hasHttpSrc && hasDataSrc) continue;
+      // 已经有 HTTP URL 的图片交由后台 offscreen 并发拉取，不再阻塞干等 2.5s
+      if (hasHttpSrc || hasDataSrc) continue;
       if (im.complete && im.naturalWidth > 0) continue;
-      if (!hasHttpSrc) continue;
       waits.push(new Promise((resolve) => {
-        const timer = setTimeout(resolve, 2500);
+        const timer = setTimeout(resolve, 400);
         const done = () => {
           clearTimeout(timer);
           im.removeEventListener('load', done);

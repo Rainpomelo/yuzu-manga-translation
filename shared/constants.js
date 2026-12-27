@@ -1,4 +1,4 @@
-export const SETTINGS_VERSION = 3;
+export const SETTINGS_VERSION = 4;
 
 export const DEFAULT_SETTINGS = {
   settingsVersion: SETTINGS_VERSION,
@@ -12,10 +12,10 @@ export const DEFAULT_SETTINGS = {
   autoFallback: false,
   translateSfx: true,
 
-  // 批处理、预加载与限流（针对免费主力 15 RPM / 250K TPM / 500 RPD 调优）
+  // 批处理、预加载与限流（Gemini 免费层自动按模型 RPM 抬高间隔，高速/OpenAI 兼容接口不再被 4.5s 硬拖）
   batchSize: 5, // 连续 5 张切片拼接（109 页约 22 次请求，框准度与省额度平衡）
   preloadPages: 5, // 对齐 1 批预加载（严格只往当前屏幕下方预加载 N 页，0~24）
-  minIntervalMs: 4500, // 约 13 次/分钟，稳稳卡在 15 RPM 安全线内
+  minIntervalMs: 800, // 通用最小间隔（Gemini 免费模型会自动按 RPM 拉高；0 表示不额外等待）
   maxImageWidth: 880, // miwumh 720px 原宽不压缩，超大通用图适度缩宽省 token
   jpegQuality: 0.82, // 保持漫画字体锐利同时减小约 20% 上传体积
   repairTimedOutImages: true, // 原网页槽位“加载超时”时顺手把后台已下到的原图补回显示
@@ -26,8 +26,9 @@ export const DEFAULT_SETTINGS = {
   showMiniBar: true,
   bubbleOpacity: 0.99,
 
-  // Gemini（用户自行填写，绝不内置密钥）
+  // Gemini（用户自行填写，绝不内置密钥；支持多 Key 轮询平摊）
   geminiApiKey: '',
+  geminiApiKeys: [], // [{ id, label, key }]
   geminiModel: 'auto', // 'auto' 或具体模型名
 
   // 自定义 OpenAI 兼容视觉接口（如 DeepSeek / SiliconFlow / OpenRouter / Ollama）
@@ -83,6 +84,30 @@ export const PROVIDER_LABELS = {
   openai: 'OpenAI 兼容',
   fallback: '离线 OCR'
 };
+
+export function getActiveGeminiKeys(settings) {
+  const list = Array.isArray(settings?.geminiApiKeys) ? settings.geminiApiKeys : [];
+  const normalized = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const key = String(item?.key || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({
+      id: String(item?.id || `k_${i + 1}`),
+      label: String(item?.label || `Key ${normalized.length + 1}`).trim(),
+      key
+    });
+  }
+  if (!normalized.length) {
+    const single = String(settings?.geminiApiKey || '').trim();
+    if (single) {
+      normalized.push({ id: 'k_default', label: 'Key 1', key: single });
+    }
+  }
+  return normalized;
+}
 
 export const TESS_LANG_MAP = {
   auto: 'eng',
@@ -151,8 +176,8 @@ export function buildVisionPrompt(sourceLang, targetLang, translateSfx, imgW, im
     `For each text region (one object per speech bubble or narration box, NOT one object per line), output:`,
     `- "box_2d": [ymin, xmin, ymax, xmax] normalized integers in 0..1000 tightly enclosing ALL text lines inside that bubble from the very top of line 1 to the very bottom of the last line (never cut off bottom lines, and do not include the outer drawing panel border).`,
     `- "type": "dialogue" | "narration" | "sfx".`,
-    `- "source": exact original text inside that bubble.`,
     `- "translation": natural ${tgtDesc} translation.`,
+    `Do NOT include the original source text (saves latency and output tokens).`,
     `If there is no readable comic text in the image, return {"items": []}.`,
     `Return ONLY valid JSON with shape {"items": [...]}.`
   ].join('\n');

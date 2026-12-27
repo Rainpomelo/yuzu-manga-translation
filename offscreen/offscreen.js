@@ -64,34 +64,55 @@ async function fetchImageBlob(url, dataUrl) {
 }
 
 /**
- * 温和串行抓取切片，避免同时抢爆原网页与图床 CDN 带宽
+ * 有限并发（并发 3）抓取切片：显著缩短拼图等待，同时避免打爆原网页图床 CDN
  */
 async function stitchBatch({ urls, dataUrls = [], needRepairIndices = [], maxImageWidth = 960, jpegQuality = 0.86 }) {
   pruneStitchCache();
   const repairSet = new Set(needRepairIndices || []);
   const repairDataUrls = {};
+  const results = new Array(urls.length).fill(null);
+  let nextIdx = 0;
+  let firstError = null;
+  const concurrency = Math.min(3, Math.max(1, urls.length));
+
+  const worker = async () => {
+    while (true) {
+      const i = nextIdx++;
+      if (i >= urls.length) break;
+      try {
+        const blob = await fetchImageBlob(urls[i], dataUrls[i]);
+        const bmp = await createImageBitmap(blob);
+        let repairDataUrl = '';
+        if (repairSet.has(i)) {
+          try {
+            repairDataUrl = await blobToDataUrl(blob);
+          } catch {
+            // 补图失败不影响翻译
+          }
+        }
+        results[i] = { index: i, bmp, repairDataUrl };
+      } catch (err) {
+        if (!firstError) firstError = err;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
   const bitmaps = [];
   const validIndices = [];
-
-  for (let i = 0; i < urls.length; i++) {
-    try {
-      const blob = await fetchImageBlob(urls[i], dataUrls[i]);
-      const bmp = await createImageBitmap(blob);
-      bitmaps.push(bmp);
-      validIndices.push(i);
-      if (repairSet.has(i)) {
-        try {
-          repairDataUrls[i] = await blobToDataUrl(blob);
-        } catch {
-          // 补图失败不影响翻译
-        }
-      }
-    } catch (err) {
-      // 如果单张彻底坏掉，继续尝试剩余切片；全失败再抛错
-      if (urls.length === 1) throw err;
+  for (const r of results) {
+    if (!r) continue;
+    bitmaps.push(r.bmp);
+    validIndices.push(r.index);
+    if (r.repairDataUrl) {
+      repairDataUrls[r.index] = r.repairDataUrl;
     }
   }
-  if (!bitmaps.length) throw new Error('该批图片全部下载失败或超时');
+  if (!bitmaps.length) {
+    if (urls.length === 1 && firstError) throw firstError;
+    throw new Error('该批图片全部下载失败或超时');
+  }
 
   const maxNatW = Math.max(...bitmaps.map(b => b.width));
   const outW = Math.min(maxImageWidth, maxNatW);
