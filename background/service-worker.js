@@ -424,15 +424,16 @@ function getNextPacificMidnightMs(nowMs = Date.now()) {
 }
 
 // 按 Google 官方 google.rpc.Status / QuotaFailure / RetryInfo 精准判定 RPM / TPM / RPD 冷却
-function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 0) {
+function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 0, model = '') {
   const now = Date.now();
   const detail = extractApiErrorDetail(rawText);
+  const modelTag = model ? `[${model}] ` : '';
   if (status === 401 || status === 403) {
     return {
       cooldownKind: 'auth',
       cooldownUntil: 0,
       cooldownHits: 0,
-      cooldownReason: detail || `HTTP ${status}`
+      cooldownReason: `${modelTag}${detail || `HTTP ${status}`}`
     };
   }
 
@@ -440,6 +441,7 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
   let quotaValue = '';
   let retryDelayMs = 0;
   let parsedMsg = detail;
+  let quotaModel = model;
 
   try {
     const j = JSON.parse(rawText);
@@ -451,6 +453,7 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
         for (const v of d.violations) {
           if (v?.quotaId && !quotaId) quotaId = String(v.quotaId);
           if (v?.quotaValue !== undefined && !quotaValue) quotaValue = String(v.quotaValue);
+          if (v?.quotaDimensions?.model && !quotaModel) quotaModel = String(v.quotaDimensions.model);
         }
       }
       if (d?.['@type']?.includes('RetryInfo') && d?.retryDelay) {
@@ -462,7 +465,8 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
     // 非 JSON 响应继续走正则兜底
   }
 
-  const combinedText = `${quotaId} ${parsedMsg} ${rawText || ''}`;
+  const finalTag = quotaModel ? `[${quotaModel}] ` : modelTag;
+  const combinedText = `${quotaId} ${parsedMsg}`;
 
   // 1) 优先判 RPD 日限额或 quotaValue=0（Google 在 RPD 429 里也会附带短 retryDelay，不能先信 retryDelay）
   if (/PerDay|Daily|per\s*day|rpd/i.test(quotaId || '') || /per\s*day|daily\s*limit|requests\s*per\s*day/i.test(parsedMsg)) {
@@ -470,7 +474,7 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
       cooldownKind: 'rpd',
       cooldownUntil: getNextPacificMidnightMs(now),
       cooldownHits: 0,
-      cooldownReason: parsedMsg || quotaId || 'RPD daily limit'
+      cooldownReason: `${finalTag}${parsedMsg || quotaId || 'RPD daily limit'}`
     };
   }
   if (quotaValue === '0' || /limit:\s*0\b/i.test(combinedText)) {
@@ -478,7 +482,7 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
       cooldownKind: 'rpd',
       cooldownUntil: getNextPacificMidnightMs(now),
       cooldownHits: 0,
-      cooldownReason: '该密钥当前层级无此模型额度 (limit: 0)'
+      cooldownReason: `${finalTag}该密钥当前层级无此模型额度 (limit: 0)`
     };
   }
 
@@ -488,8 +492,8 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
     if (raSec > 0) retryDelayMs = Math.ceil(raSec * 1000);
   }
   if (!retryDelayMs) {
-    const msgMatch = combinedText.match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i)
-      || combinedText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+    const msgMatch = `${parsedMsg} ${rawText || ''}`.match(/retry\s+in\s+(\d+(?:\.\d+)?)s/i)
+      || String(rawText || '').match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
     if (msgMatch) retryDelayMs = Math.ceil(parseFloat(msgMatch[1]) * 1000);
   }
 
@@ -497,17 +501,15 @@ function computeGeminiKeyCooldown(status, rawText, retryAfterHeader, prevHits = 
   const kind = /InputTokens|TokensPerMinute|TPM/i.test(combinedText) ? 'tpm' : 'rpm';
   let waitMs;
   if (retryDelayMs > 0) {
-    // 按官方提示时间 + 1.5s 安全缓冲（带少量随机抖动防齐撞边界）
     waitMs = retryDelayMs + 1500 + Math.floor(Math.random() * 500);
   } else {
-    // 无 retryDelay 时截断指数退避：5s → 10s → 20s → 40s → 60s
     waitMs = Math.min(60000, 5000 * Math.pow(2, Math.max(0, nextHits - 1))) + Math.floor(Math.random() * 1000);
   }
   return {
     cooldownKind: kind,
     cooldownUntil: now + waitMs,
     cooldownHits: nextHits,
-    cooldownReason: parsedMsg || quotaId || `HTTP ${status}`
+    cooldownReason: `${finalTag}${parsedMsg || quotaId || `HTTP ${status}`}`
   };
 }
 
@@ -657,13 +659,13 @@ async function callGeminiVision(settings, stitched, perKeyMinInterval = 0) {
     }
     if (res.status === 401 || res.status === 403) {
       const errText = await res.text().catch(() => '');
-      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits);
+      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits, model);
       poolState = await patchKeyState(entry.id, cool);
       throw makeTypedError('AUTH', `${entry.label}: 密钥无效 (HTTP ${res.status})`);
     }
     if (res.status === 429 || res.status === 503) {
       const errText = await res.text().catch(() => '');
-      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits);
+      const cool = computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), st.cooldownHits, model);
       poolState = await patchKeyState(entry.id, cool);
       const waitBrief = formatWaitBrief(Math.max(1000, cool.cooldownUntil - Date.now()));
       const kindLabel = cool.cooldownKind === 'rpd' ? '日限额已满' : (cool.cooldownKind === 'tpm' ? 'TPM 限流' : 'RPM 限流/繁忙');
@@ -1034,7 +1036,7 @@ async function handleTestConnection(payload) {
       if (geminiKeyId && (res.status === 401 || res.status === 403 || res.status === 429 || res.status === 503)) {
         const curPool = await getKeyPoolState();
         const prevHits = curPool.keys[geminiKeyId]?.cooldownHits || 0;
-        await patchKeyState(geminiKeyId, computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), prevHits));
+        await patchKeyState(geminiKeyId, computeGeminiKeyCooldown(res.status, errText, res.headers.get('retry-after'), prevHits, model));
       }
       throw new Error(`${model}: HTTP ${res.status}${detail ? `：${detail}` : ''}`);
     }

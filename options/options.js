@@ -564,11 +564,22 @@ function populate(settings, runtime, cache, keyPool) {
   keyPoolState = keyPool || { rrIndex: 0, keys: {} };
 
   if (Array.isArray(settings.geminiApiKeys) && settings.geminiApiKeys.length) {
-    geminiKeys = settings.geminiApiKeys.map((item, idx) => ({
-      id: item?.id || `k_${Date.now().toString(36)}_${idx}`,
-      label: item?.label || '',
-      key: item?.key || ''
-    }));
+    let renamedDefault = false;
+    geminiKeys = settings.geminiApiKeys.map((item, idx) => {
+      let label = item?.label || '';
+      if (/^账号\s*(\d+)$/.test(label.trim())) {
+        label = `Key ${RegExp.$1}`;
+        renamedDefault = true;
+      }
+      return {
+        id: item?.id || `k_${Date.now().toString(36)}_${idx}`,
+        label,
+        key: item?.key || ''
+      };
+    });
+    if (renamedDefault) {
+      queueAutoSave({ geminiApiKeys: getNormalizedKeysForSave() }, true).catch(() => {});
+    }
   } else if (settings.geminiApiKey?.trim()) {
     geminiKeys = [{ id: 'k_default', label: tr('optGeminiKeyDefaultName', { n: 1 }), key: settings.geminiApiKey.trim() }];
   } else {
