@@ -1,29 +1,67 @@
-# Yuzu Manga Translation v1.3.1
+# Yuzu Manga Translation
 
-面向竖屏条漫 / 切片韩漫的轻量本地 Chrome 扩展（Manifest V3），默认适配 `miwumh.com`（与图床 `*.bakamh.de`），其他漫画站可在弹窗中一键授权并持久化挂载。
+一款面向网页漫画与条漫的本地 Chrome 翻译扩展（Manifest V3），可将**英语、韩语、日语**漫画气泡实时翻译为**简体中文 / 繁体中文**并自然覆盖回原图。默认开箱支持 `miwumh.com`（及图床 `*.bakamh.de`），其他漫画网站可在弹窗中一键授权并持久化启用。
 
-A lightweight, local-first Chrome extension (MV3) for translating vertical webtoons and sliced manhwa directly in the browser. Ships with default support for `miwumh.com` and persistent one-click opt-in for any other manga site.
+> 版本更新记录请前往 [Releases](https://github.com/Rainpomelo/yuzu-manga-translation/releases) 查看。
 
-## v1.3.1 更新内容 / What's New
+## 主要功能
 
-- **后台响应超时收紧 / Tighter Translation Timeouts**: 收敛 Gemini 自动候选轮询上限与单次调用耗时，为后台请求与切片拉取设置硬超时，避免单个慢请求拖垮整个批次或长时间卡在“响应超时”。
+### 翻译引擎
 
-## v1.3.0 更新内容
+- **Google Gemini 视觉模型**：直连 Google 官方接口，自动分页拉取账号下全部可用模型，标注免费层级参考额度（RPM / TPM / RPD）；支持自动轮询主力模型、按限速节奏排队请求，以及超时与异常熔断。
+- **OpenAI 兼容视觉接口**：支持接入 SiliconFlow、OpenRouter、Qwen-VL 或本地 Ollama 等兼容接口（本地服务可留空密钥），外部接口域名可在设置页一键授权。
+- **内置离线 OCR + 谷歌翻译**：打包本地 Tesseract.js v5 及英 / 韩 / 日语言数据，不填 API Key 也能直接使用。默认不开启 AI 失败静默降级，避免噪点误翻污染画面；需要时可在批次角标一键切换离线重译，或在设置中开启自动切换。
 
-- **全新中英双语界面与品牌重塑 / Brand & Bilingual UI**: 升级为 **Yuzu Manga Translation**，更换暖柚黄极简编辑风图标，并新增 `shared/i18n.js`（`zh` / `en` 全量同步字典，零依赖）。
-- **克制原生极简风格 / Minimalist Native Aesthetic**: 重写弹窗、设置页与页面悬浮条样式，自动跟随系统亮/暗色主题，统一状态点与排版。
-- **离线 OCR 术语与逻辑清晰化 / Clearer Offline OCR**: 全面移除晦涩术语，统一为“离线 OCR”；AI 失败时默认不静默误翻，可通过角标一键重试或改用离线 OCR。
-- **持久化域名挂载与重连提示 / Persistent Host Scripts & Reload Detection**: 额外授权站点通过 `chrome.scripting.registerContentScripts` 持久化保存，重启浏览器或刷新后依然自动挂载；扩展重载导致页面断连时，弹窗直接提示“刷新页面”而不再误导重新授权。
-- **保留全部 v1.2.x 核心能力**: Gemini 完整模型列表分页拉取（无正则截断）、免费额度自动轮询与动态 RPM 间隔、OpenAI 兼容视觉接口、原图加载超时自动补图与 IndexedDB 本地缓存。
+### 漫画排版与阅读体验
 
-## 安装与更新 / Load Unpacked
+- **跨切片纵向拼图**：可将连续 1–6 张图片拼接后统一送译，保持上下文人称一致、定位更准，同时大幅节省请求次数。
+- **气泡还原与排版**：自动采样原气泡底色并调整字号缩放（70%–150%）与底色不透明度（65%–100%）；提示模型忽略常见半透明网页水印，并支持开关拟声词（SFX）翻译。
+- **可控的自动翻译与预加载**：支持滚屏自动翻译，严格仅覆盖当前视口及下方设定页数（0–24 页），不偷跑整话；也可在弹窗中一键翻译整话或重译当前页。
+- **原图对照与补图**：按住 `Alt` 可临时查看原图；针对原网页图片“加载超时”的槽位，可自动将后台已拉取到的原图补回显示。
+- **悬浮控制与批次角标**：支持单批重译、切换离线 OCR 重译、临时隐藏译文以及恢复悬浮条。
+- **本地缓存**：基于 IndexedDB 缓存翻译结果，重复翻阅无需重复请求，设置页可查看批次数并一键清空。
 
-1. 在 Chrome 地址栏打开 `chrome://extensions/`
-2. 若已加载旧版，点击 **Yuzu Manga Translation** 卡片右下角的刷新图标（确认版本号为 `1.3.1`）
-3. 首次安装：开启右上角 **开发者模式** → **加载已解压的扩展程序** → 选择本仓库根目录（或从 [Releases](../../releases) 下载解压后的目录）
-4. 打开扩展 **设置**，填入你的 Gemini API Key（或配置 OpenAI 兼容视觉接口），修改会自动保存并同步。
-5. 打开漫画章节页即可阅读；按住 `Alt` 可临时查看原图。
+### 站点适配与界面
 
-## 许可协议 / License
+- **任意网站一键授权**：默认适配 `miwumh.com`，其他漫画网站通过弹窗一键授权后使用持久化脚本挂载，刷新页面或重启浏览器依然生效；扩展重载导致页面断连时会直接提示刷新页面。
+- **中英双语界面**：弹窗、设置页与页面悬浮条支持中文 / English 实时切换，自动跟随系统浅色 / 深色主题。
+- **本地优先与隐私**：API 密钥仅保存在浏览器本地 `chrome.storage.local`，请求直接发往你选择的接口，不经过任何第三方中转服务器。修改设置会自动保存并同步。
+
+## 安装方式
+
+1. 前往 [Releases](https://github.com/Rainpomelo/yuzu-manga-translation/releases) 下载最新的 `yuzu-manga-translation-vX.Y.Z.zip` 并解压（或直接克隆本仓库）。
+2. 在 Chrome 地址栏打开 `chrome://extensions/`，开启右上角 **开发者模式**。
+3. 点击 **加载已解压的扩展程序**，选择解压后的目录（包含 `manifest.json` 的文件夹）。
+4. 打开扩展 **设置** 页：
+   - 使用 **Gemini**：填入你的 Gemini API Key，扩展会自动保存并拉取可用模型列表；或直接选择免费额度高的模型测试连通。
+   - 使用 **OpenAI 兼容接口**：填入 Base URL、模型名与密钥（本地服务可留空），外部域名先点 **授权此域名**。
+   - 不使用 AI：直接将引擎切换为 **离线 OCR** 即可。
+5. 打开漫画章节页即可阅读；非默认站点点开扩展弹窗选择 **在此网站启用**。
+
+## 常用参数默认值
+
+| 设置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 源语言 / 目标语言 | 自动检测 → 简体中文 | 支持英 / 韩 / 日 → 简 / 繁中文 |
+| 每批拼接页数 | 5 页（1–6 可调） | 兼顾识别准确度与请求额度 |
+| 向下预加载页数 | 5 页（0–24 可调） | 仅预加载当前视口下方 N 页 |
+| AI 请求最小间隔 | 4500 ms | 适配合适的每分钟请求上限，降低限流概率 |
+| 拼图最大宽度 / 压缩质量 | 880 px / 0.82 | 保证文字清晰的同时减小上传体积 |
+
+## 项目结构
+
+```text
+├── manifest.json          # Chrome Manifest V3 配置
+├── background/            # Service Worker：模型拉取、限流队列、翻译调度与域名挂载
+├── content/               # 页面脚本与样式：气泡排版、角标、悬浮条与滚动监听
+├── offscreen/             # Offscreen Worker：图片拉取、拼图采样与离线 OCR
+├── popup/                 # 扩展弹窗界面
+├── options/               # 设置页面
+├── shared/                # 常量、存储、IndexedDB 缓存与中英双语字典
+├── icons/                 # 扩展图标
+└── vendor/tesseract/      # 内置 Tesseract.js v5 与 eng / kor / jpn 语言包
+```
+
+## 许可协议
 
 本项目采用 [MIT + No Capture License (MITNC-1.1)](./LICENSE) 许可协议（`Source-Available`，非 OSI 开源协议）。`vendor/tesseract/` 下的离线 OCR 资源遵循其各自上游开源许可。
